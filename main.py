@@ -106,8 +106,7 @@ async def register(name: str = Form(...), file: UploadFile = File(...)):
             )
  
     return {
-        "uuid": str(user_uuid),
-        "name": name
+        "uuid": str(user_uuid)
     }
  
  
@@ -171,8 +170,7 @@ async def login(
                     {
                         "uuid": str(row[0]),
                         "name": row[1],
-                        "similarity": round((1.0 - row[2]) * 100, 2),
-                        "distance": round(float(row[2]), 4)
+                        "accuracy": round((1.0 - row[2]) * 100, 2)
                     }
                     for row in rows
                 ]
@@ -193,54 +191,66 @@ async def login(
     }
  
  
-@app.post("/debug")
-async def debug(file: UploadFile = File(...)):
-    """Shows actual distance to ALL registered users — helps tune threshold."""
-    contents = await file.read()
-    img = decode_image(contents)
- 
-    if img is None:
-        raise HTTPException(status_code=400, detail="Invalid image file")
- 
-    faces = face_app.get(img)
-    if not faces:
-        raise HTTPException(status_code=400, detail="No face detected")
- 
-    emb = normalize_embedding(faces[0].embedding)
- 
+@app.post("/register_multi")
+async def register(
+    name: str = Form(...),
+    files: list[UploadFile] = File(...)  # multiple frames, one registration
+):
+    """
+    Input  : name, files (3-5 frames of same person from different angles)
+    Output : { uuid, name, photos_used, photos_skipped }
+
+    Client should capture: front, left, right, up, down
+    All frames averaged into ONE embedding in DB.
+    """
+    embeddings = []
+    skipped = 0
+
+    for file in files:
+        contents = await file.read()
+        img = decode_image(contents)
+        if img is None:
+            skipped += 1
+            continue
+
+        faces = face_app.get(img)
+
+        # Skip frames where face not detected or multiple faces
+        if not faces or len(faces) > 1:
+            skipped += 1
+            continue
+
+        embeddings.append(normalize_embedding(faces[0].embedding))
+
+    if not embeddings:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid face frames found. Ensure each frame has exactly one face."
+        )
+
+    if len(embeddings) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="At least 2 valid frames required for accurate registration."
+        )
+
+    # Average → renormalize → store ONE row
+    avg_embedding = normalize_embedding(np.mean(embeddings, axis=0))
+
+    user_uuid = uuid.uuid4()
     with get_conn() as conn:
         with conn.cursor() as cur:
-            # Return ALL users with their distances — no threshold filter
             cur.execute(
-                """
-                SELECT id, name, embedding <=> %s AS distance
-                FROM face_users
-                ORDER BY distance ASC
-                """,
-                (emb,),
+                "INSERT INTO face_users (id, name, embedding) VALUES (%s, %s, %s)",
+                (user_uuid, name, avg_embedding)
             )
-            rows = cur.fetchall()
- 
+
     return {
-        "faces_detected": len(faces),
-        "all_matches": [
-            {
-                "uuid": str(row[0]),
-                "name": row[1],
-                "distance": round(float(row[2]), 4),
-                "similarity": round((1 - float(row[2])) * 100, 2),
-                "would_pass_at_threshold": {
-                    "50%": float(row[2]) <= 0.50,
-                    "60%": float(row[2]) <= 0.40,
-                    "70%": float(row[2]) <= 0.30,
-                    "75%": float(row[2]) <= 0.25,
-                    "80%": float(row[2]) <= 0.20,
-                }
-            }
-            for row in rows
-        ]
+        "uuid": str(user_uuid),
+        "name": name,
+        "photos_used": len(embeddings),
+        "photos_skipped": skipped
     }
- 
  
 if __name__ == "__main__":
     import uvicorn
